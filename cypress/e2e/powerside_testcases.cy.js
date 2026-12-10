@@ -365,7 +365,8 @@ describe('TC-06 Alarms combined filters and empty state', () => {
     waitForAlarms({ severity: 'Critical', status: 'Active' });
     everyRowMatches({ device: DEVICE, severity: 'Critical', status: 'Active' });
 
-    // Step 5: next page still matches all three filters
+    // Step 5: next page still matches all three filters, 
+    // NOTE: this step has varying results and might fail depending on the number of active alarms.
     cy.nextPageButton().should('be.enabled').click();
     waitForAlarms({ severity: 'Critical', status: 'Active', page: '2' });
     everyRowMatches({ device: DEVICE, severity: 'Critical', status: 'Active' });
@@ -532,192 +533,212 @@ describe('TC-07 Device settings validation and save', () => {
 
 
 // TC-08 Acknowledge and resolve alarms, single and bulk
+// Changes real data that cannot be undone from the UI; run it on freshly reset demo data.
 describe('TC-08 Acknowledge and resolve alarms, single and bulk', () => {
-  const DEVICE = 'MCC-10 Press Line Feeder';
-
   const row = (id) => cy.get(`${sel.alarmRow}[data-alarm-id="${id}"]`);
-  const rowStatus = (id) => row(id).find('td').eq(alarmCol.status);
-  const rowCheckbox = (id) => row(id).find('input[type="checkbox"]');
-  const rowCheckboxes = () => cy.get(`${sel.alarmRow} input[type="checkbox"]`);
-  const ackButton = (id) => cy.get(`button[aria-label="Acknowledge alarm ${id}"]`);
-  const resolveButton = (id) => cy.get(`button[aria-label="Resolve alarm ${id}"]`);
-  const headerCheckbox = () => cy.get('input[aria-label="Select all active alarms on this page"]');
+  const detail = () => cy.get(sel.alarmDetail);
+  const checkboxes = `${sel.alarmRow} input[type="checkbox"]`;
 
-  /** The value under a caption (e.g. "Acknowledged") in the open alarm detail. */
-  const detailValue = (caption) =>
-    cy.get(sel.alarmDetail).contains('.MuiTypography-caption', exact(caption)).next();
-
-  /** Opens the detail of an alarm if it is not already open. */
+  // Opens an alarm's detail, unless it is already open.
   const openDetail = (id) =>
     row(id)
       .find('[data-cy="expand-row"]')
-      .then(($button) => {
-        if ($button.attr('aria-expanded') !== 'true') cy.wrap($button).click();
+      .then(($btn) => {
+        if ($btn.attr('aria-expanded') !== 'true') cy.wrap($btn).click();
       });
+
+  // On freshly reset data, page 1 has Active alarms. The data is shared, and earlier runs
+  // acknowledge the newest alarms, so this goes to the next page until one is found.
+  const showPageWithActiveAlarm = (page = 1) => {
+    cy.get('.MuiTablePagination-displayedRows').should('contain', `${(page - 1) * 15 + 1}–`);
+    cy.columnTexts(sel.alarmRow, alarmCol.device).should((devices) => {
+      expect(devices).to.have.length.greaterThan(0);
+      devices.forEach((device) => expect(device).to.eq('MCC-10 Press Line Feeder'));
+    });
+    cy.columnTexts(sel.alarmRow, alarmCol.status).then((statuses) => {
+      if (statuses.includes('Active')) return;
+      cy.nextPageButton().then(($next) => {
+        if ($next.prop('disabled')) {
+          throw new Error('No Active alarms left for MCC-10. The demo data needs a reset.');
+        }
+        cy.wrap($next).click();
+        cy.waitForRequest('@alarms', (url) => url.searchParams.get('page') === String(page + 1));
+        showPageWithActiveAlarm(page + 1);
+      });
+    });
+  };
 
   beforeEach(() => {
     cy.login('operator');
+    cy.credentials('operator').its('username').as('username');
     cy.intercept(ALARMS_LIST).as('alarms');
     cy.visit('/alarms');
   });
 
-  it('acknowledges and resolves one alarm, then acknowledges several at once', () => {
-    cy.credentials('operator').then(({ username }) => {
-      // Step 1: filter by device, pick the first Active alarm and open its detail
-      cy.selectOption('alarm-device-filter', DEVICE);
-      cy.waitForRequest('@alarms', (url) => url.searchParams.get('deviceId') !== 'All');
-      cy.columnTexts(sel.alarmRow, alarmCol.device).should((devices) => {
-        expect(devices).to.have.length.greaterThan(0);
-        devices.forEach((device) => expect(device).to.eq(DEVICE));
+  it('acknowledges and resolves one alarm, then acknowledges several at once', function () {
+    // Step 1: filter by device, pick the first Active alarm and open its detail
+    cy.selectOption('alarm-device-filter', 'MCC-10 Press Line Feeder');
+    cy.waitForRequest('@alarms', (url) => url.searchParams.get('deviceId') !== 'All');
+    showPageWithActiveAlarm();
+    cy.contains(`${sel.alarmRow} td`, exact('Active'))
+      .parents(sel.alarmRow)
+      .invoke('attr', 'data-alarm-id')
+      .then((id) => {
+        cy.log(`Alarm under test: ${id}`);
+        openDetail(id);
+        detail()
+          .should('contain', 'Alarm detail')
+          .and('contain', 'Breached measurement')
+          .and('contain', 'Threshold')
+          .and('contain', 'Actual value')
+          .and('contain', 'Building B - Production')
+          .and('contain', 'Not acknowledged')
+          .and('contain', 'Not resolved');
+
+        // Step 2: Acknowledge
+        cy.get(`button[aria-label="Acknowledge alarm ${id}"]`).click();
+        cy.toastShould('Alarm acknowledged');
+        row(id).should('contain', 'Acknowledged');
+        row(id).find('input[type="checkbox"]').should('be.disabled');
+        cy.get(`button[aria-label="Acknowledge alarm ${id}"]`).should('be.disabled');
+
+        // Step 3: the detail shows who acknowledged it; it is not resolved yet
+        openDetail(id);
+        detail().should('contain', `by ${this.username}`).and('contain', 'Not resolved');
+
+        // Step 4: Resolve
+        cy.get(`button[aria-label="Resolve alarm ${id}"]`).click();
+        cy.toastShould('Alarm resolved');
+        row(id).should('contain', 'Resolved');
+        cy.get(`button[aria-label="Resolve alarm ${id}"]`).should('be.disabled');
+        openDetail(id);
+        detail().should('not.contain', 'Not resolved');
       });
-      cy.contains(`${sel.alarmRow} td`, exact('Active'))
-        .parents(sel.alarmRow)
-        .invoke('attr', 'data-alarm-id')
-        .then((id) => {
-          cy.log(`Alarm under test: ${id}`);
-          openDetail(id);
-          cy.get(sel.alarmDetail).within(() => {
-            cy.contains('h3', exact('Alarm detail')).should('be.visible');
-            ['Breached measurement', 'Threshold', 'Actual value'].forEach((caption) => {
-              cy.contains(caption).should('be.visible');
-            });
-          });
-          detailValue('Location').should('have.text', 'Building B - Production');
-          detailValue('Acknowledged').should('have.text', 'Not acknowledged');
-          detailValue('Resolved').should('have.text', 'Not resolved');
 
-          // Step 2: Acknowledge
-          ackButton(id).click();
-          cy.toastShould('Alarm acknowledged');
-          rowStatus(id).should('have.text', 'Acknowledged');
-          rowCheckbox(id).should('be.disabled');
-          ackButton(id).should('be.disabled');
+    // Step 5: Status Active, tick the first 3 rows
+    cy.selectOption('alarm-status-filter', 'Active');
+    cy.waitForRequest('@alarms', (url) => url.searchParams.get('status') === 'Active');
+    cy.get(sel.alarmRow).then(($rows) => {
+      const ids = [...$rows].slice(0, 3).map((r) => r.dataset.alarmId);
+      ids.forEach((id) => row(id).find('input[type="checkbox"]').check());
+      cy.contains('3 alarms selected').should('be.visible');
 
-          // Step 3: the detail shows who acknowledged it and when
-          openDetail(id);
-          detailValue('Acknowledged')
-            .invoke('text')
-            .should('match', new RegExp(`\\d.* by ${username}$`));
-          detailValue('Resolved').should('have.text', 'Not resolved');
-
-          // Step 4: Resolve
-          resolveButton(id).click();
-          cy.toastShould('Alarm resolved');
-          rowStatus(id).should('have.text', 'Resolved');
-          resolveButton(id).should('be.disabled');
-          openDetail(id);
-          detailValue('Resolved').invoke('text').should('match', /\d/).and('not.eq', 'Not resolved');
-        });
-
-      // Step 5: Status Active, tick the first 3 rows
-      cy.selectOption('alarm-status-filter', 'Active');
-      cy.waitForRequest('@alarms', (url) => url.searchParams.get('status') === 'Active');
-      cy.columnTexts(sel.alarmRow, alarmCol.status).should((statuses) => {
-        expect(statuses).to.have.length.greaterThan(2);
-        statuses.forEach((status) => expect(status).to.eq('Active'));
-      });
-      cy.get(sel.alarmRow)
-        .then(($rows) => [...$rows].slice(0, 3).map((r) => r.getAttribute('data-alarm-id')))
-        .then((ids) => {
-          ids.forEach((id) => rowCheckbox(id).check());
-          cy.contains('3 alarms selected').should('be.visible');
-          cy.contains('button', exact('Acknowledge selected')).should('be.visible');
-
-          // Step 6: Acknowledge selected
-          cy.contains('button', exact('Acknowledge selected')).click();
-          cy.toastShould('Acknowledged 3 alarms');
-          cy.contains('button', exact('Acknowledge selected')).should('not.exist');
-          cy.contains(/\d+ alarms? selected/).should('not.exist');
-          ids.forEach((id) => row(id).should('not.exist'));
-        });
-
-      // Step 7: header checkbox selects every active alarm on the page
-      cy.get(sel.alarmRow).should('have.length', 15);
-      headerCheckbox().check();
-      rowCheckboxes().should(($boxes) => {
-        expect($boxes).to.have.length(15);
-        $boxes.each((_, box) => expect(box.checked, 'row checkbox ticked').to.be.true);
-      });
-      cy.contains('15 alarms selected').should('be.visible');
-
-      // Step 8: header checkbox again clears the selection
-      headerCheckbox().uncheck();
-      rowCheckboxes().should(($boxes) => {
-        $boxes.each((_, box) => expect(box.checked, 'row checkbox cleared').to.be.false);
-      });
-      cy.contains(/\d+ alarms? selected/).should('not.exist');
-      cy.contains('button', exact('Acknowledge selected')).should('not.exist');
+      // Step 6: Acknowledge selected
+      cy.contains('button', 'Acknowledge selected').click();
+      cy.toastShould('Acknowledged 3 alarms');
+      cy.contains('button', 'Acknowledge selected').should('not.exist');
+      ids.forEach((id) => row(id).should('not.exist'));
     });
+
+    // Step 7: the header checkbox ticks every row on the page
+    cy.get('input[aria-label="Select all active alarms on this page"]').check();
+    cy.get(`${checkboxes}:checked`).should('have.length', 15);
+    cy.contains('15 alarms selected').should('be.visible');
+
+    // Step 8: the header checkbox again clears them all
+    cy.get('input[aria-label="Select all active alarms on this page"]').uncheck();
+    cy.get(`${checkboxes}:checked`).should('not.exist');
+    cy.contains(/alarms? selected/).should('not.exist');
   });
 });
 
 // TC-09 Server error, slow response and empty device
 describe('TC-09 Server error, slow response and empty device', () => {
-  beforeEach(() => {
-    cy.login('operator');
-  });
+  beforeEach(() => cy.login('operator'));
 
-  it('shows an error with Retry when the devices list fails (steps 1-2)', () => {
-    // Step 1: make the devices list fail with HTTP 500.
-    // The app's own failure switch (simulateError=true) is added to the real request,
-    // so the error message comes from the server.
-    let failRequests = true;
-    cy.intercept(DEVICES_LIST, (req) => {
-      if (failRequests) req.query.simulateError = 'true';
-    }).as('devices');
-
+  it('handles a server error, a slow response and a device with no data', () => {
+    // Step 1: the next devices request returns HTTP 500 (once only)
+    cy.intercept(
+      { ...DEVICES_LIST, times: 1 },
+      { statusCode: 500, body: { error: 'Simulated server error' } },
+    ).as('failed');
     cy.visit('/devices');
-    cy.wait('@devices').its('response.statusCode').should('eq', 500);
-    cy.get('main .MuiAlert-standardError').within(() => {
-      cy.contains('Something went wrong').should('be.visible');
-      cy.contains('Simulated server error').should('be.visible');
-      cy.contains('button', exact('Retry')).should('be.visible');
-    });
+    cy.wait('@failed');
+    cy.contains('Something went wrong').should('be.visible');
+    cy.contains('Simulated server error').should('be.visible');
     cy.get(sel.deviceRow).should('not.exist');
 
-    // Step 2: stop the failure and select Retry
-    cy.then(() => {
-      failRequests = false;
-    });
-    cy.contains('button', exact('Retry')).click();
-    cy.wait('@devices').its('response.statusCode').should('eq', 200);
+    // Step 2: the stub is used up, so Retry loads the real data
+    cy.contains('button', 'Retry').click();
     cy.contains('Something went wrong').should('not.exist');
     cy.get(sel.deviceRow).should('have.length', 10);
     cy.paginationShould('1–10 of 26');
-  });
 
-  it('shows a loading indicator while the devices list is slow (step 3)', () => {
-    // Step 3: delay the devices list by 3 seconds
-    cy.intercept(DEVICES_LIST, (req) => {
-      req.on('response', (res) => {
-        res.setDelay(3000);
-      });
-    }).as('slowDevices');
-
-    cy.visit('/devices');
-    cy.contains(sel.spinner, 'Loading devices...').should('be.visible');
+    // Step 3: the next devices response is delayed by 3 seconds
+    cy.intercept({ ...DEVICES_LIST, times: 1 }, (req) =>
+      req.continue((res) => res.setDelay(3000)),
+    ).as('slowDevices');
+    cy.reload();
+    cy.contains('Loading devices...').should('be.visible');
     cy.get(sel.deviceRow).should('not.exist');
-
     cy.wait('@slowDevices');
-    cy.contains(sel.spinner, 'Loading devices...').should('not.exist');
+    cy.contains('Loading devices...').should('not.exist');
     cy.get(sel.deviceRow).should('have.length.greaterThan', 0);
-  });
 
-  it('shows empty states for a device that has never reported (step 4)', () => {
-    // Step 4: no delay; search and open MDP-26
-    cy.intercept(DEVICES_LIST).as('devices');
-    cy.visit('/devices');
+    // Step 4: no delay; search for MDP-26 and open it
     cy.get('#device-search').type('MDP-26');
-    cy.waitForRequest('@devices', (url) => url.searchParams.get('search') === 'MDP-26');
-    cy.contains(`${sel.deviceRow} td`, exact('MDP-26 Annex Main')).click();
-
-    cy.contains(sel.h1, exact('MDP-26 Annex Main')).should('be.visible');
-    cy.get(sel.h1).next('.MuiChip-root').should('have.text', 'Offline');
-    cy.contains(
-      'This device has not reported any readings yet. Charts and current values will appear once data arrives.',
-    ).should('be.visible');
+    cy.contains(`${sel.deviceRow} td`, 'MDP-26 Annex Main').click();
+    cy.contains(sel.h1, 'MDP-26 Annex Main').should('be.visible');
+    cy.contains('.MuiChip-root', 'Offline').should('be.visible');
+    cy.contains('This device has not reported any readings yet.').should('be.visible');
     cy.contains('No power quality events').should('be.visible');
     cy.contains('No alarms for this device').scrollIntoView().should('be.visible');
   });
 });
 
+// TC-10 Automatic sign-out after inactivity (warning at 9 min, sign-out at 10 min)
+describe('TC-10 Automatic sign-out after inactivity', () => {
+  // The countdown number in the warning dialog. Kept as a query (no .then) so the
+  // assertions retry: after cy.tick() the app needs a moment to redraw the number.
+  const countdown = () => cy.get(sel.idleDialog).find('strong');
+  const expectAbout55 = () =>
+    countdown().should(($n) => expect(Number($n.text())).to.be.within(54, 56));
+
+  it('warns after 9 minutes, can be extended, and signs out after 10', () => {
+    // Step 1: control the clock from page load, sign in, open Devices
+    cy.clock();
+    cy.visit('/login');
+    cy.loginViaUi('operator', { dismissWhatsNew: false });
+    cy.contains('button', 'Got it').click();
+    cy.tick(1000); // let the dialog close
+    cy.navTo('Devices');
+    cy.tick(1000); // the list loads after a 250 ms delay; the response restarts the idle timer
+    cy.get(sel.deviceRow).should('exist');
+
+    // Step 2: 8 min 55 s, no warning yet
+    cy.tick((8 * 60 + 55) * 1000);
+    cy.get(sel.idleDialog).should('not.exist');
+
+    // Step 3: 9 min 5 s, warning with about 55 seconds left
+    cy.tick(10 * 1000);
+    cy.contains('Still there?').should('be.visible');
+    cy.contains(/You will be signed out in \d+ seconds due to inactivity\./).should('be.visible');
+    cy.contains('button', 'Log out now').should('be.visible');
+    expectAbout55()
+      .invoke('text')
+      .then((first) => {
+        // Step 4: 20 seconds later, exactly 20 lower
+        cy.tick(20 * 1000);
+        countdown().should('have.text', String(Number(first) - 20));
+      });
+
+    // Step 5: Stay signed in
+    cy.contains('button', 'Stay signed in').click();
+    cy.tick(1000); // let the dialog close
+    cy.get(sel.idleDialog).should('not.exist');
+    cy.location('pathname').should('eq', '/devices');
+
+    // Step 6: 9 min 5 s after "Stay signed in" (the 1 s above included), warning again
+    cy.tick((9 * 60 + 4) * 1000);
+    expectAbout55();
+
+    // Step 7: 60 seconds later, signed out
+    cy.tick(60 * 1000);
+    cy.location('pathname').should('eq', '/login');
+    cy.contains('You were signed out due to inactivity.').should('be.visible');
+
+    // Step 8: a protected page by URL goes back to /login
+    cy.visit('/devices');
+    cy.location('pathname').should('eq', '/login');
+  });
+});

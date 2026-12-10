@@ -85,7 +85,7 @@ Cypress.Commands.add('navTo', (label) => {
 Cypress.Commands.addQuery('navLabels', () => () =>
   Cypress.$('header a[href^="/"]')
     .toArray()
-    .map((a) => a.innerText.trim())
+    .map((a) => a.textContent.trim())
     .filter(Boolean),
 );
 
