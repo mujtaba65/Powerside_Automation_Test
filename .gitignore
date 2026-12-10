@@ -1,0 +1,7 @@
+node_modules/
+# Local credentials - never commit
+cypress.env.json
+# Cypress run output
+cypress/screenshots/
+cypress/videos/
+cypress/downloads/

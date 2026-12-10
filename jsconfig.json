@@ -1,0 +1,7 @@
+{
+  "compilerOptions": {
+    "types": ["cypress"],
+    "checkJs": false
+  },
+  "include": ["cypress/**/*.js", "cypress.config.js"]
+}
